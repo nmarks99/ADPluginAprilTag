@@ -6,6 +6,7 @@ APRILTAG = ../apriltag
 SRC_DIRS += $(APRILTAG) $(APRILTAG)/common $(APRILTAG)/aruco
 USR_INCLUDES += -I$(APRILTAG)
 USR_CFLAGS += -std=gnu99
+USR_CFLAGS += -DNDEBUG
 
 LIBRARY_IOC = apriltag
 
