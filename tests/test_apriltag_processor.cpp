@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <optional>
+#include <string_view>
 #include <stdexcept>
 #include <vector>
 
@@ -259,10 +261,220 @@ void test_configure() {
     testOk1(proc.detect(tiny.data(), 4, 4, 4).empty());
 }
 
+
+constexpr int CAM_WIDTH = 1280;
+constexpr int CAM_HEIGHT = 720;
+constexpr double TAG_SIZE = 0.1;
+constexpr double T_TOL_M = 0.001;
+constexpr double R_TOL_DEG = 1.0;
+constexpr double DEG = PI / 180.0;
+
+const CameraIntrinsics PINHOLE{900.0, 900.0, 639.5, 359.5, {}};
+const CameraIntrinsics DISTORTED{900.0, 900.0, 639.5, 359.5,
+                                 {-0.28, 0.07, 0.0008, -0.0006, 0.0, 0.02, 0.0, 0.0}};
+
+Mat3 multiply(const Mat3& a, const Mat3& b) {
+    Mat3 r{};
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            for (int k = 0; k < 3; k++) {
+                r[i][j] += a[i][k] * b[k][j];
+            }
+        }
+    }
+    return r;
+}
+
+/// R = Rz(yaw) * Ry(pitch) * Rx(roll), angles in degrees.
+Mat3 rpy_to_rotation(double roll, double pitch, double yaw) {
+    const double cr = std::cos(roll * DEG), sr = std::sin(roll * DEG);
+    const double cp = std::cos(pitch * DEG), sp = std::sin(pitch * DEG);
+    const double cy = std::cos(yaw * DEG), sy = std::sin(yaw * DEG);
+    const Mat3 Rx = {{{1, 0, 0}, {0, cr, -sr}, {0, sr, cr}}};
+    const Mat3 Ry = {{{cp, 0, sp}, {0, 1, 0}, {-sp, 0, cp}}};
+    const Mat3 Rz = {{{cy, -sy, 0}, {sy, cy, 0}, {0, 0, 1}}};
+    return multiply(Rz, multiply(Ry, Rx));
+}
+
+Mat3 quaternion_to_rotation(const std::array<double, 4>& q) {
+    const auto [w, x, y, z] = q;
+    return {{{1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)},
+             {2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)},
+             {2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)}}};
+}
+
+/// Angle in degrees of the rotation between a and b.
+double rotation_error_deg(const Mat3& a, const Mat3& b) {
+    double trace = 0.0;
+    for (int i = 0; i < 3; i++) {
+        for (int k = 0; k < 3; k++) {
+            trace += a[k][i] * b[k][i];
+        }
+    }
+    return std::acos(std::clamp((trace - 1) / 2, -1.0, 1.0)) / DEG;
+}
+
+double distance(const std::array<double, 3>& a, const Vec3& b) {
+    return std::hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+}
+
+bool near(const std::array<double, 4>& a, const std::array<double, 4>& b, double tol) {
+    return std::equal(a.begin(), a.end(), b.begin(),
+                      [tol](double x, double y) { return std::abs(x - y) < tol; });
+}
+
+/// Pixel of tag point (x, y, 0) in meters, with optional distortion.
+Point2 project_tag_point(const CameraIntrinsics& k, const Mat3& R, const Vec3& t, double x, double y) {
+    const double X = R[0][0] * x + R[0][1] * y + t[0];
+    const double Y = R[1][0] * x + R[1][1] * y + t[1];
+    const double Z = R[2][0] * x + R[2][1] * y + t[2];
+    return distort_point({k.fx * X / Z + k.cx, k.fy * Y / Z + k.cy}, k);
+}
+
+/// Detection with exact corners, no image. Corner p[i] is the tag point (u, v) * TAG_SIZE / 2 of apriltag.c.
+Detection analytic_detection(const CameraIntrinsics& k, const Mat3& R, const Vec3& t) {
+    constexpr std::array<Point2, 4> IDEAL = {{{-1, 1}, {1, 1}, {1, -1}, {-1, -1}}};
+    Detection d;
+    for (int i = 0; i < 4; i++) {
+        d.corners[i] = project_tag_point(k, R, t, IDEAL[i][0] * TAG_SIZE / 2, IDEAL[i][1] * TAG_SIZE / 2);
+    }
+    const Point2 c = project_tag_point(k, R, t, 0, 0);
+    d.cx = c[0];
+    d.cy = c[1];
+    return d;
+}
+
+struct PoseCheck {
+    bool ok;
+    double t_err;
+    double r_err;
+};
+
+PoseCheck check_pose(const std::optional<Pose>& pose, const Mat3& R, const Vec3& t) {
+    if (!pose) {
+        return {false, 1e9, 1e9};
+    }
+    const double t_err = distance(pose->t, t);
+    const double r_err = rotation_error_deg(quaternion_to_rotation(pose->q), R);
+    return {t_err <= T_TOL_M && r_err < R_TOL_DEG, t_err, r_err};
+}
+
+void test_undistort() {
+    const Point2 p = undistort_point({100.25, 600.75}, PINHOLE);
+    testOk(p[0] == 100.25 && p[1] == 600.75, "zero distortion: undistort is identity");
+
+    double max_err = 0.0;
+    for (int u = 0; u <= CAM_WIDTH; u += 64) {
+        for (int v = 0; v <= CAM_HEIGHT; v += 48) {
+            const Point2 back = distort_point(undistort_point({double(u), double(v)}, DISTORTED), DISTORTED);
+            max_err = std::max(max_err, std::hypot(back[0] - u, back[1] - v));
+        }
+    }
+    testOk(max_err < 1e-3, "distort(undistort(p)) == p over the image (max err %.2g px)", max_err);
+}
+
+void test_quaternion_rpy() {
+    const double h = std::sqrt(0.5);
+    testOk1(near(rotation_to_quaternion(rpy_to_rotation(0, 0, 0)), {1, 0, 0, 0}, 1e-12));
+    testOk1(near(rotation_to_quaternion(rpy_to_rotation(0, 0, 90)), {h, 0, 0, h}, 1e-12));
+
+    const auto q = rotation_to_quaternion(rpy_to_rotation(-160, 0, 0));
+    testOk(near(q, {std::cos(-80 * DEG), std::sin(-80 * DEG), 0, 0}, 1e-12) && q[0] >= 0,
+           "roll -160: q = (%.4f, %.4f, %.4f, %.4f), w >= 0", q[0], q[1], q[2], q[3]);
+
+    const Mat3 R = rpy_to_rotation(20, -15, 10);
+    const auto rpy = rotation_to_rpy_deg(R);
+    testOk(std::abs(rpy[0] - 20) < 1e-9 && std::abs(rpy[1] + 15) < 1e-9 && std::abs(rpy[2] - 10) < 1e-9,
+           "RPY round trip: (%.6f, %.6f, %.6f)", rpy[0], rpy[1], rpy[2]);
+
+    const Mat3 R2 = rpy_to_rotation(170, 60, -120);
+    const Mat3 R2_back = quaternion_to_rotation(rotation_to_quaternion(R2));
+    double max_diff = 0.0;
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            max_diff = std::max(max_diff, std::abs(R2_back[i][j] - R2[i][j]));
+        }
+    }
+    testOk(max_diff < 1e-12, "quaternion round trip, trace < 0 branch (max diff %.2g)", max_diff);
+
+    const auto gimbal = rotation_to_rpy_deg(rpy_to_rotation(0, 90, 30));
+    testOk(std::abs(gimbal[0]) < 1e-6 && std::abs(gimbal[1] - 90) < 1e-6 && std::abs(gimbal[2] - 30) < 1e-6,
+           "gimbal lock: (%.4f, %.4f, %.4f) == (0, 90, 30)", gimbal[0], gimbal[1], gimbal[2]);
+}
+
+void test_pose_analytic() {
+    const Mat3 R = rpy_to_rotation(20, -15, 10);
+    const Vec3 t = {0.05, -0.03, 1.0};
+
+    const auto pose = estimate_pose(analytic_detection(PINHOLE, R, t), PINHOLE, TAG_SIZE);
+    const auto c1 = check_pose(pose, R, t);
+    testOk(c1.ok && c1.t_err < 1e-5 && c1.r_err < 1e-3, "exact corners: t err %.2g m, R err %.2g deg",
+           c1.t_err, c1.r_err);
+
+    const auto dpose = estimate_pose(analytic_detection(DISTORTED, R, t), DISTORTED, TAG_SIZE);
+    const auto c2 = check_pose(dpose, R, t);
+    testOk(c2.ok && c2.t_err < 1e-5 && c2.r_err < 1e-3,
+           "exact distorted corners: t err %.2g m, R err %.2g deg", c2.t_err, c2.r_err);
+
+    testOk(pose && pose->ambiguity >= 0 && pose->ambiguity <= 1 && pose->error >= 0,
+           "error %.3g >= 0, ambiguity %.3g in [0, 1]", pose ? pose->error : -1, pose ? pose->ambiguity : -1);
+}
+
+/// Render one tag36h11 at (R, t), detect, and estimate the pose with pose_intrinsics.
+std::optional<Pose> detect_and_estimate(const CameraIntrinsics& render_k, const CameraIntrinsics& pose_k,
+                                        const Mat3& R, const Vec3& t) {
+    auto family = make_family(0);
+    std::vector<uint8_t> img(static_cast<size_t>(CAM_WIDTH) * CAM_HEIGHT, BACKGROUND);
+    render_tag(img, CAM_WIDTH, CAM_HEIGHT, family.get(), 7, render_k, R, t, TAG_SIZE);
+    AprilTagProcessor proc;
+    proc.configure(DetectorSettings{});
+    const auto dets = proc.detect(img.data(), CAM_WIDTH, CAM_HEIGHT, CAM_WIDTH);
+    if (dets.size() != 1 || dets[0].id != 7) {
+        return std::nullopt;
+    }
+    return estimate_pose(dets[0], pose_k, TAG_SIZE);
+}
+
+void test_pose_images() {
+    struct Case {
+        const char* name;
+        std::array<double, 3> rpy;
+        Vec3 t;
+    };
+    const Case cases[] = {
+        {"square-on", {0, 0, 0}, {0.0, 0.0, 1.0}},
+        {"tilted", {20, -15, 10}, {0.05, -0.03, 1.0}},
+        {"off-center", {0, 30, 0}, {0.3, 0.2, 1.0}},
+    };
+    for (const auto& c : cases) {
+        const Mat3 R = rpy_to_rotation(c.rpy[0], c.rpy[1], c.rpy[2]);
+        const auto pose = detect_and_estimate(PINHOLE, PINHOLE, R, c.t);
+        const auto r = check_pose(pose, R, c.t);
+        testOk(r.ok, "%s: t err %.3f mm, R err %.3f deg", c.name, r.t_err * 1e3, r.r_err);
+        if (std::string_view(c.name) == "square-on") {
+            const bool rpy_ok = pose && std::all_of(pose->rpy_deg.begin(), pose->rpy_deg.end(),
+                                                    [](double v) { return std::abs(v) < R_TOL_DEG; });
+            testOk(rpy_ok, "square-on: RPY near (0, 0, 0): (%.3f, %.3f, %.3f)", pose ? pose->rpy_deg[0] : NAN,
+                   pose ? pose->rpy_deg[1] : NAN, pose ? pose->rpy_deg[2] : NAN);
+        }
+    }
+}
+
+void test_pose_distortion() {
+    const Mat3 R = rpy_to_rotation(0, 30, 0);
+    const Vec3 t = {0.3, 0.2, 1.0};
+    const auto with = check_pose(detect_and_estimate(DISTORTED, DISTORTED, R, t), R, t);
+    testOk(with.ok, "distorted image, undistorted: t err %.3f mm, R err %.3f deg", with.t_err * 1e3,
+           with.r_err);
+    const auto without = check_pose(detect_and_estimate(DISTORTED, PINHOLE, R, t), R, t);
+    testOk(without.t_err > 5 * T_TOL_M, "distorted image, not undistorted: t err %.3f mm > 5 mm",
+           without.t_err * 1e3);
+}
+
 } // namespace
 
 MAIN(testAprilTagProcessor) {
-    testPlan(39);
+    testPlan(56);
     test_detect_tag36h11();
     test_rotations();
     test_all_families();
@@ -272,5 +484,10 @@ MAIN(testAprilTagProcessor) {
     test_input_not_modified();
     test_stride();
     test_configure();
+    test_undistort();
+    test_quaternion_rpy();
+    test_pose_analytic();
+    test_pose_images();
+    test_pose_distortion();
     return testDone();
 }

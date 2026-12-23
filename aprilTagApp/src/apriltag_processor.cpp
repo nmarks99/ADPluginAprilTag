@@ -1,10 +1,13 @@
 #include "apriltag_processor.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 #include <string>
 
 #include "apriltag.h"
+#include "apriltag_pose.h"
+#include "common/homography.h"
 #include "tag16h5.h"
 #include "tag25h9.h"
 #include "tag36h11.h"
@@ -14,9 +17,16 @@
 #include "tagStandard41h12.h"
 #include "tagStandard52h13.h"
 
+#include "scope_exit.hpp"
 #include "tag_config.hpp"
 
 namespace {
+
+/// apriltag puts pixel i over [i, i+1]; OpenCV puts its center at i.
+constexpr double APRILTAG_TO_OPENCV = -0.5;
+constexpr int UNDISTORT_ITERATIONS = 20;
+constexpr int POSE_ITERATIONS = 50;
+constexpr double RAD_TO_DEG = 57.29577951308232;
 
 struct FamilyFuncs {
     apriltag_family_t* (*create)();
@@ -63,7 +73,8 @@ void AprilTagProcessor::configure(const DetectorSettings& settings) {
         apriltag_detector_clear_families(td);
         family_.reset();
         const auto& funcs = FAMILY_FUNCS[settings.family_index];
-        family_ = std::unique_ptr<apriltag_family, FamilyDeleter>(funcs.create(), FamilyDeleter{funcs.destroy});
+        family_ =
+            std::unique_ptr<apriltag_family, FamilyDeleter>(funcs.create(), FamilyDeleter{funcs.destroy});
         if (!family_) {
             throw std::bad_alloc();
         }
@@ -108,10 +119,10 @@ std::vector<Detection> AprilTagProcessor::detect(const uint8_t* gray, int width,
         d.id = det->id;
         d.hamming = det->hamming;
         d.decision_margin = det->decision_margin;
-        d.cx = det->c[0];
-        d.cy = det->c[1];
+        d.cx = det->c[0] + APRILTAG_TO_OPENCV;
+        d.cy = det->c[1] + APRILTAG_TO_OPENCV;
         for (int k = 0; k < 4; k++) {
-            d.corners[k] = {det->p[k][0], det->p[k][1]};
+            d.corners[k] = {det->p[k][0] + APRILTAG_TO_OPENCV, det->p[k][1] + APRILTAG_TO_OPENCV};
         }
         detections.push_back(d);
     }
@@ -161,4 +172,132 @@ std::vector<Detection> sort_and_truncate(std::vector<Detection> detections, size
     std::stable_sort(detections.begin(), detections.end(),
                      [](const Detection& a, const Detection& b) { return a.id < b.id; });
     return detections;
+}
+
+Point2 undistort_point(Point2 p, const CameraIntrinsics& intrinsics) {
+    const auto& [k1, k2, p1, p2, k3, k4, k5, k6] = intrinsics.dist;
+    const double x0 = (p[0] - intrinsics.cx) / intrinsics.fx;
+    const double y0 = (p[1] - intrinsics.cy) / intrinsics.fy;
+    double x = x0;
+    double y = y0;
+    for (int i = 0; i < UNDISTORT_ITERATIONS; i++) {
+        const double r2 = x * x + y * y;
+        const double icdist = (1 + ((k6 * r2 + k5) * r2 + k4) * r2) / (1 + ((k3 * r2 + k2) * r2 + k1) * r2);
+        const double dx = 2 * p1 * x * y + p2 * (r2 + 2 * x * x);
+        const double dy = p1 * (r2 + 2 * y * y) + 2 * p2 * x * y;
+        x = (x0 - dx) * icdist;
+        y = (y0 - dy) * icdist;
+    }
+    return {x * intrinsics.fx + intrinsics.cx, y * intrinsics.fy + intrinsics.cy};
+}
+
+std::optional<Pose> estimate_pose(const Detection& detection, const CameraIntrinsics& intrinsics,
+                                  double tag_size) {
+    const bool distorted =
+        std::any_of(intrinsics.dist.begin(), intrinsics.dist.end(), [](double k) { return k != 0.0; });
+    auto undistort = [&](Point2 p) { return distorted ? undistort_point(p, intrinsics) : p; };
+
+    // Ideal tag coordinates of p[0]..p[3], as in apriltag.c.
+    constexpr std::array<Point2, 4> IDEAL = {{{-1, 1}, {1, 1}, {1, -1}, {-1, -1}}};
+
+    apriltag_detection_t det{};
+    std::unique_ptr<zarray_t, decltype(&zarray_destroy)> corr(zarray_create(sizeof(float[4])),
+                                                              zarray_destroy);
+    for (int i = 0; i < 4; i++) {
+        const Point2 p = undistort(detection.corners[i]);
+        det.p[i][0] = p[0];
+        det.p[i][1] = p[1];
+        const float c[4] = {static_cast<float>(IDEAL[i][0]), static_cast<float>(IDEAL[i][1]),
+                            static_cast<float>(p[0]), static_cast<float>(p[1])};
+        zarray_add(corr.get(), c);
+    }
+    const Point2 c = undistort({detection.cx, detection.cy});
+    det.c[0] = c[0];
+    det.c[1] = c[1];
+
+    std::unique_ptr<matd_t, decltype(&matd_destroy)> H(
+        homography_compute(corr.get(), HOMOGRAPHY_COMPUTE_FLAG_SVD), matd_destroy);
+    det.H = H.get();
+
+    apriltag_detection_info_t info{};
+    info.det = &det;
+    info.tagsize = tag_size;
+    info.fx = intrinsics.fx;
+    info.fy = intrinsics.fy;
+    info.cx = intrinsics.cx;
+    info.cy = intrinsics.cy;
+    double err1 = 0.0;
+    double err2 = 0.0;
+    apriltag_pose_t pose1{};
+    apriltag_pose_t pose2{};
+    estimate_tag_pose_orthogonal_iteration(&info, &err1, &pose1, &err2, &pose2, POSE_ITERATIONS);
+    auto free_poses = scope_exit([&] {
+        matd_destroy(pose1.R);
+        matd_destroy(pose1.t);
+        matd_destroy(pose2.R);
+        matd_destroy(pose2.t);
+    });
+
+    const bool second_best = pose2.R && err2 < err1;
+    const apriltag_pose_t& best = second_best ? pose2 : pose1;
+
+    Pose pose;
+    Mat3 R;
+    for (int i = 0; i < 3; i++) {
+        pose.t[i] = MATD_EL(best.t, i, 0);
+        for (int j = 0; j < 3; j++) {
+            R[i][j] = MATD_EL(best.R, i, j);
+        }
+    }
+    pose.q = rotation_to_quaternion(R);
+    pose.rpy_deg = rotation_to_rpy_deg(R);
+    pose.error = std::min(err1, err2);
+    const double worst = std::max(err1, err2);
+    pose.ambiguity = (err2 == HUGE_VAL || worst <= 0.0) ? 0.0 : pose.error / worst;
+
+    auto finite = [](const auto& a) {
+        return std::all_of(a.begin(), a.end(), [](double v) { return std::isfinite(v); });
+    };
+    if (!finite(pose.t) || !finite(pose.q) || !finite(pose.rpy_deg) || !std::isfinite(pose.error)) {
+        return std::nullopt;
+    }
+    return pose;
+}
+
+std::array<double, 4> rotation_to_quaternion(const Mat3& R) {
+    std::array<double, 4> q;
+    const double trace = R[0][0] + R[1][1] + R[2][2];
+    if (trace > 0) {
+        const double s = 2 * std::sqrt(1 + trace);
+        q = {s / 4, (R[2][1] - R[1][2]) / s, (R[0][2] - R[2][0]) / s, (R[1][0] - R[0][1]) / s};
+    } else if (R[0][0] > R[1][1] && R[0][0] > R[2][2]) {
+        const double s = 2 * std::sqrt(1 + R[0][0] - R[1][1] - R[2][2]);
+        q = {(R[2][1] - R[1][2]) / s, s / 4, (R[0][1] + R[1][0]) / s, (R[0][2] + R[2][0]) / s};
+    } else if (R[1][1] > R[2][2]) {
+        const double s = 2 * std::sqrt(1 + R[1][1] - R[0][0] - R[2][2]);
+        q = {(R[0][2] - R[2][0]) / s, (R[0][1] + R[1][0]) / s, s / 4, (R[1][2] + R[2][1]) / s};
+    } else {
+        const double s = 2 * std::sqrt(1 + R[2][2] - R[0][0] - R[1][1]);
+        q = {(R[1][0] - R[0][1]) / s, (R[0][2] + R[2][0]) / s, (R[1][2] + R[2][1]) / s, s / 4};
+    }
+    const double norm = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    const double sign = q[0] < 0 ? -1.0 : 1.0;
+    for (double& v : q) {
+        v *= sign / norm;
+    }
+    return q;
+}
+
+std::array<double, 3> rotation_to_rpy_deg(const Mat3& R) {
+    constexpr double GIMBAL_EPS = 1e-9;
+    const double pitch = std::asin(std::clamp(-R[2][0], -1.0, 1.0));
+    double roll = 0.0;
+    double yaw = 0.0;
+    if (std::abs(R[2][0]) < 1.0 - GIMBAL_EPS) {
+        roll = std::atan2(R[2][1], R[2][2]);
+        yaw = std::atan2(R[1][0], R[0][0]);
+    } else {
+        yaw = std::atan2(-R[0][1], R[1][1]);
+    }
+    return {roll * RAD_TO_DEG, pitch * RAD_TO_DEG, yaw * RAD_TO_DEG};
 }
